@@ -74,3 +74,7 @@ or just double-click `run_orm_combiner.bat`
 - All three images must have the same dimensions
 - The application extracts the **red channel** from each input image and combines them into RGB channels
 - Output is saved as PNG format
+
+## License
+
+GNU General Public License v3.0: see [LICENSE](LICENSE).
