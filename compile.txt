@@ -1,1 +1,1 @@
-py -3.12 -m PyInstaller --onefile --windowed .\orm_combiner.py
+py -3.12 -m PyInstaller --onefile --windowed --name BB_ORM_Combiner .\orm_combiner.py

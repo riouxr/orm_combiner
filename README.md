@@ -1,4 +1,4 @@
-# ORM Texture Combiner
+# BB_ORM_Combiner
 
 A simple drag-and-drop application to combine three texture maps into a single ORM (Occlusion-Roughness-Metallic) texture.
 
@@ -11,10 +11,7 @@ Combines three texture files into a single ORM (Occlusion-Roughness-Metallic) te
 
 **Now with Batch Processing!** Process hundreds of texture sets at once!
 
-The tool automatically detects common texture suffixes including:
-- **AO/Occlusion**: _AO, _ao, _O, _o, _OCC, _occ, _Occlusion, _occlusion, _ambientocclusion
-- **Roughness**: _ROUGH, _rough, _R, _r, _Roughness, _roughness, _GLOSS, _gloss, _Glossiness
-- **Metallic**: _METAL, _metal, _MET, _met, _M, _m, _Metallic, _metallic, _Metalness, _metalness
+Maps are recognised by the end of the file name, such as `_AmbientOcclusion`, `_Rough`, `_Metalness`, `_Color`, `_NormalDX` or `_Displacement`. Upper and lower case are the same.
 
 It also recognises albedo, normal and height maps, and copies them under matching names.
 
@@ -27,10 +24,22 @@ Names are built as **prefix + name + suffix**, and the list previews them as you
 | Field | Default | Notes |
 |---|---|---|
 | Prefix | `T_` | Not doubled if the source name already starts with it |
-| Name | `*` | `*` is the detected name. `hero_*` adds to it, `hero` replaces it |
+| Name | `*` | `*` is the detected name. `hero_*` adds to it, `hero` replaces it. Applies to the sets selected in the list |
 | Suffixes | `_ORM` `_BC` `_N` `_D` | One each for ORM, albedo, normal and height |
 
+**Naming several sets:** select a set in the list and type its name. Each set keeps its own. With nothing selected (press Escape or click an empty part of the list), the name applies to every set you haven't named yourself. Empty the field to undo a set's own name. Prefix and suffixes always apply to all sets.
+
 Separators such as `_` are part of what you type. If two files would end up with the same name, they turn red and the Combine button is disabled.
+
+## Filters
+
+Click **Edit Filters** to see or change the endings for each map. Your changes are remembered the next time you open the app, and **Reset to defaults** brings back the originals.
+
+They are saved in `%APPDATA%\BB_ORM_Combiner\filters.json`.
+
+## DX and GL normal maps
+
+If a texture has both, the DX one is used. Switch **Preferred normal** to GL to use the other. If there is only one, it is used whichever format it is. Normal maps are copied, not converted, and the list shows which format was picked.
 
 ## UDIM tiles
 
@@ -58,7 +67,7 @@ python orm_combiner.py
 ```
 
 2. Drag and drop texture files or entire folders into the window
-   - Files can have any common AO, Roughness, or Metallic suffix (see list above)
+   - Files can have any ending listed under Edit Filters
    - Files are automatically grouped by base name
    - You can drop multiple files or entire folders at once!
 

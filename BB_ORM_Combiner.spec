@@ -22,7 +22,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='orm_combiner',
+    name='BB_ORM_Combiner',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
