@@ -6,499 +6,531 @@ Combines three texture maps into a single ORM texture:
 - Green channel from Roughness map
 - Blue channel from Metallic map
 
-Automatically detects common texture suffixes (case-insensitive)
+Automatically detects common texture suffixes (case-insensitive) and UDIM tiles.
+Output names are built from an editable prefix, name and per-map suffix.
 """
 
-import tkinter as tk
-from tkinter import ttk, messagebox
-from tkinterdnd2 import DND_FILES, TkinterDnD
-from PIL import Image
 import os
 import re
 import shutil
+import tkinter as tk
+from collections import Counter
+from tkinter import ttk, messagebox
+
+from PIL import Image
+from tkinterdnd2 import DND_FILES, TkinterDnD
+
+APP_TITLE = "ORM Texture Combiner"
+
+# ── palette, shared with BB_FileRenamer ─────────────────────────────────────
+DARK = "#0f0f17"
+PANEL = "#17172a"
+CARD = "#1e1e35"
+ACCENT = "#7c3aed"
+ACCENT_HOVER = "#8b5cf6"
+GREEN = "#4ade80"
+RED = "#f87171"
+YELLOW = "#fbbf24"
+TEXT = "#f1f5f9"
+MUTED = "#64748b"
+BORDER = "#2d2d4e"
+HOVER = "#252545"
+DISABLED = "#4a4a68"
+
+UI = ("Segoe UI", 9)
+UI_SMALL = ("Segoe UI", 8)
+UI_BOLD = ("Segoe UI", 9, "bold")
+UI_TITLE = ("Segoe UI", 14, "bold")
+
+# ── texture detection ───────────────────────────────────────────────────────
+IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.tga', '.tiff')
+OUTPUT_FOLDER = "Converted"
+
+# Checked in this order; matching is case-insensitive.
+MAP_SUFFIXES = {
+    'AO': ['_ao', '_o', '_occ', '_occlusion', '_ambientocclusion'],
+    'ROUGH': ['_rough', '_r', '_roughness', '_gloss', '_glossiness'],
+    'METAL': ['_metal', '_met', '_m', '_metallic', '_metalness'],
+    'ALBEDO': ['_albedo', '_basecolor', '_bc', '_diffuse', '_color', '_col', '_alb'],
+    'NORMAL': ['_normal', '_normalmap', '_norm', '_nrm', '_n'],
+    'HEIGHT': ['_height', '_displacement', '_disp', '_displace', '_h', '_d'],
+}
+MAP_TYPES = tuple(MAP_SUFFIXES)
+ORM_TYPES = ('AO', 'ROUGH', 'METAL')
+
+# A UDIM tile at the end of a name. ".1001" is the standard form. "_1001" is
+# limited to 1xxx so that resolutions such as _2048 and _4096 are left alone.
+UDIM_PATTERN = re.compile(r'(?:\.([1-9]\d{3})|_(1\d{3}))$')
+
+
+def split_udim(name):
+    """('Grid_M.1001') -> ('Grid_M', '1001', False); no tile -> (name, None, False).
+
+    The last value is True for "_1024", which could also be a resolution.
+    """
+    match = UDIM_PATTERN.search(name)
+    if match:
+        tile = match.group(1) or match.group(2)
+        if int(tile) >= 1001:
+            return name[:match.start()], tile, match.group(0) == '_1024'
+    return name, None, False
+
+
+def _strip_albedo_suffix(name):
+    """Drop a leftover albedo suffix from generator naming like T_foo_BC_NORM."""
+    for suffix in MAP_SUFFIXES['ALBEDO']:
+        if name.lower().endswith(suffix):
+            return name[:-len(suffix)]
+    return name
+
+
+def _split_map_suffix(name):
+    """Return (map type, name without its suffix). No known suffix means albedo."""
+    for map_type, suffixes in MAP_SUFFIXES.items():
+        for suffix in suffixes:
+            if name.lower().endswith(suffix):
+                base = name[:-len(suffix)]
+                return map_type, base if map_type == 'ALBEDO' else _strip_albedo_suffix(base)
+    return 'ALBEDO', name
+
+
+def parse_filename(filename, udim=True):
+    """Return (map type, base name, UDIM tile or None, tile is ambiguous).
+
+    The tile may follow the map suffix (Grid_M.1001) or precede it (Grid.1001_M).
+    """
+    name = os.path.splitext(filename)[0]
+    tile, ambiguous = None, False
+    if udim:
+        name, tile, ambiguous = split_udim(name)
+    map_type, base = _split_map_suffix(name)
+    if udim and not tile:
+        base, tile, ambiguous = split_udim(base)
+        if tile and map_type != 'ALBEDO':
+            base = _strip_albedo_suffix(base)
+    if base.lower().startswith('t_'):
+        base = base[2:]
+    return map_type, base, tile, ambiguous
+
+
+def build_groups(paths):
+    """Sort files into sets: {(base name, tile or None): {map type: path}}."""
+    parsed = [(path, parse_filename(os.path.basename(path))) for path in paths]
+    # "_1024" is only a tile when the same texture also has unmistakable tiles.
+    udim_bases = {base for _, (_, base, tile, ambiguous) in parsed if tile and not ambiguous}
+    groups = {}
+    for path, (map_type, base, tile, ambiguous) in parsed:
+        if ambiguous and base not in udim_bases:
+            map_type, base, tile, _ = parse_filename(os.path.basename(path), udim=False)
+        if base.strip():
+            groups.setdefault((base, tile), {})[map_type] = path
+    return groups
+
+
+# ── output naming ───────────────────────────────────────────────────────────
+DEFAULT_PREFIX = "T_"
+DEFAULT_NAME = "*"
+DEFAULT_SUFFIXES = {'ORM': "_ORM", 'ALBEDO': "_BC", 'NORMAL': "_N", 'HEIGHT': "_D"}
+ILLEGAL_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+class Naming:
+    """prefix + name + suffix, then the UDIM tile and extension."""
+
+    def __init__(self, prefix=DEFAULT_PREFIX, name=DEFAULT_NAME, suffixes=None):
+        self.prefix = prefix
+        self.name = name.strip() or "*"
+        self.suffixes = {**DEFAULT_SUFFIXES, **(suffixes or {})}
+
+    def error(self):
+        """Return why these names cannot be used, or None."""
+        parts = [self.prefix, self.name.replace("*", ""), *self.suffixes.values()]
+        bad = sorted(set(ILLEGAL_CHARS.findall("".join(parts))))
+        if bad:
+            return "Not allowed in file names:  " + "  ".join(bad)
+        return None
+
+    def filename(self, base, tile, output, ext):
+        # Don't double a prefix the source already has ("SM_" + "SM_Rock").
+        # Only when it ends in a separator: "T" must not eat into "Table".
+        prefix = self.prefix
+        if (prefix and not prefix[-1].isalnum() and len(base) > len(prefix)
+                and base.lower().startswith(prefix.lower())):
+            base = base[len(prefix):]
+        stem = prefix + self.name.replace("*", base) + self.suffixes[output]
+        return stem + (f".{tile}" if tile else "") + ext
+
+
+def orm_complete(group):
+    return all(t in group for t in ORM_TYPES)
+
+
+def plan_outputs(key, group, naming):
+    """List what a set produces as (output type, full output path)."""
+    base, tile = key
+    source = next(group[t] for t in MAP_TYPES if t in group)
+    folder = os.path.join(os.path.dirname(source), OUTPUT_FOLDER)
+    outputs = []
+    if any(t in group for t in ORM_TYPES):
+        outputs.append(('ORM', os.path.join(folder, naming.filename(base, tile, 'ORM', '.png'))))
+    for map_type in ('ALBEDO', 'NORMAL', 'HEIGHT'):
+        if map_type in group:
+            ext = os.path.splitext(group[map_type])[1]
+            outputs.append((map_type, os.path.join(
+                folder, naming.filename(base, tile, map_type, ext))))
+    return outputs
+
+
+def find_collisions(paths):
+    """Return the normalised paths that more than one output would write to."""
+    counts = Counter(os.path.normcase(p) for p in paths)
+    return {p for p, n in counts.items() if n > 1}
+
+
+def combine_orm(group, output_path):
+    """Pack the red channel of AO, roughness and metallic into RGB. Missing maps are black."""
+    channels = []
+    for map_type in ORM_TYPES:
+        if map_type in group:
+            with Image.open(group[map_type]) as img:
+                channels.append(img.convert('RGB').getchannel(0))
+        else:
+            channels.append(None)
+    sizes = {c.size for c in channels if c is not None}
+    if len(sizes) > 1:
+        raise ValueError("Size mismatch")
+    size = sizes.pop()
+    channels = [c if c is not None else Image.new('L', size, 0) for c in channels]
+    Image.merge('RGB', channels).save(output_path, 'PNG')
+
+
+# ── UI ──────────────────────────────────────────────────────────────────────
+class FlatButton(tk.Label):
+    """Label styled as a button, so it can be coloured like the rest of the UI."""
+
+    def __init__(self, parent, text, command, primary=False):
+        self._command = command
+        self._primary = primary
+        self._enabled = True
+        super().__init__(parent, text=f"  {text}  ",
+                         font=UI_BOLD if primary else UI, pady=5)
+        self.bind("<Button-1>", lambda _e: self._enabled and self._command())
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", lambda _e: self._paint())
+        self._paint()
+
+    def _enter(self, _event):
+        if self._enabled:
+            self.configure(bg=ACCENT_HOVER if self._primary else HOVER, fg=TEXT)
+
+    def _paint(self):
+        if not self._enabled:
+            self.configure(bg=CARD, fg=DISABLED, cursor="")
+        elif self._primary:
+            self.configure(bg=ACCENT, fg=TEXT, cursor="hand2")
+        else:
+            self.configure(bg=CARD, fg=MUTED, cursor="hand2")
+
+    def set_enabled(self, on):
+        self._enabled = bool(on)
+        self._paint()
+
 
 class ORMCombiner:
-    # Define suffix patterns for each texture type (case-insensitive)
-    AO_SUFFIXES = ['_AO', '_ao', '_O', '_o', '_OCC', '_occ', '_Occlusion', '_occlusion', '_ambientocclusion']
-    ROUGH_SUFFIXES = ['_ROUGH', '_rough', '_R', '_r', '_Roughness', '_roughness', '_GLOSS', '_gloss', '_Glossiness']
-    METAL_SUFFIXES = ['_METAL', '_metal', '_MET', '_met', '_M', '_m', '_Metallic', '_metallic', '_Metalness', '_metalness']
-    ALBEDO_SUFFIXES = ['_ALBEDO', '_albedo', '_BaseColor', '_basecolor', '_BC', '_bc', '_Diffuse', '_diffuse', '_Color', '_color', '_COL', '_col', '_ALB', '_alb']
-    NORMAL_SUFFIXES = ['_NORMAL', '_normal', '_NormalMap', '_normalmap', '_NORM', '_norm', '_NRM', '_nrm', '_N', '_n']
-    HEIGHT_SUFFIXES = ['_HEIGHT', '_height', '_Displacement', '_displacement', '_DISP', '_disp', '_DISPLACE', '_displace', '_H', '_h', '_D', '_d']
-    
+    COLUMNS = (('AO', "AO"), ('ROUGH', "ROUGH"), ('METAL', "METAL"),
+               ('ALBEDO', "ALBEDO"), ('NORMAL', "NORMAL"), ('HEIGHT', "HEIGHT"))
+
     def __init__(self, root):
         self.root = root
-        self.root.title("ORM Texture Combiner - Batch Mode")
-        self.root.geometry("800x650")  # Increased height from 600 to 650
-        
-        # Store file groups by base name
-        # Structure: {base_name: {'AO': path, 'ROUGH': path, 'METAL': path, 'ALBEDO': path, 'NORMAL': path, 'HEIGHT': path}}
-        self.file_groups = {}
-        
-        # Settings
+        root.title(APP_TITLE)
+        root.geometry("1020x720")
+        root.minsize(900, 560)
+        root.configure(bg=DARK)
+
+        self.paths = []     # every accepted file, in the order it was added
+        self.groups = {}    # see build_groups
+
         self.ignore_missing = tk.BooleanVar(value=False)
-        
-        self.setup_ui()
-        
-    def setup_ui(self):
-        # Title
-        title = ttk.Label(self.root, text="ORM Texture Combiner - Batch Mode", 
-                         font=('Arial', 16, 'bold'))
-        title.pack(pady=(10, 5))  # Reduced bottom padding
-        
-        # Instructions
-        instructions = ttk.Label(self.root, 
-                                text="Drag and drop texture files (AO, Roughness, Metallic, Albedo, Normal, Height)\n" +
-                                     "Files will be grouped by base name and processed in batch",
-                                justify='center')
-        instructions.pack(pady=(0, 5))  # Reduced padding
-        
-        # Drop zone frame
-        drop_frame_container = tk.Frame(self.root)
-        drop_frame_container.pack(pady=(5, 10), padx=20, fill=tk.BOTH, expand=True)  # Reduced top padding
-        
-        # Drop zone
-        self.drop_frame = tk.Frame(drop_frame_container, bg='#e0e0e0', 
-                                   relief=tk.SUNKEN, bd=2, height=120)  # Reduced from 150 to 120
-        self.drop_frame.pack(fill=tk.X, pady=(0, 10))
-        self.drop_frame.pack_propagate(False)
-        
-        # Enable drag and drop
-        self.drop_frame.drop_target_register(DND_FILES)
-        self.drop_frame.dnd_bind('<<Drop>>', self.on_drop)
-        
-        drop_label = ttk.Label(self.drop_frame, 
-                              text="📁 Drop texture files here\n(or entire folders)",
-                              background='#e0e0e0',
-                              font=('Arial', 12))
-        drop_label.pack(expand=True)
-        
-        # File list with scrollbar
-        list_label = ttk.Label(drop_frame_container, text="Detected texture sets:")
-        list_label.pack(anchor='w')
-        
-        list_frame = tk.Frame(drop_frame_container)
-        list_frame.pack(fill=tk.BOTH, expand=True)
-        
-        scrollbar = ttk.Scrollbar(list_frame)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        
-        self.file_listbox = tk.Listbox(list_frame, 
-                                       yscrollcommand=scrollbar.set,
-                                       font=('Courier', 9),
-                                       height=12)  # Reduced from 15 to 12
-        self.file_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scrollbar.config(command=self.file_listbox.yview)
-        
-        # Status bar
-        self.status_label = ttk.Label(self.root, text="Ready. Drop files to begin.", 
-                                     relief=tk.SUNKEN, anchor='w')
-        self.status_label.pack(side=tk.BOTTOM, fill=tk.X, padx=5, pady=5)
-        
-        # Button frame
-        button_frame = tk.Frame(self.root)
-        button_frame.pack(side=tk.BOTTOM, pady=10)
-        
-        # Clear button
-        self.clear_btn = ttk.Button(button_frame, text="Clear All", 
-                                    command=self.clear_all)
-        self.clear_btn.pack(side=tk.LEFT, padx=5)
-        
-        # Combine button
-        self.combine_btn = ttk.Button(button_frame, text="Combine All Textures", 
-                                     command=self.combine_all_textures,
-                                     state='disabled')
-        self.combine_btn.pack(side=tk.LEFT, padx=5)
-        
-        # Settings frame
-        settings_frame = tk.Frame(self.root)
-        settings_frame.pack(side=tk.BOTTOM, pady=5)
-        
-        # Ignore Missing checkbox
-        ignore_check = ttk.Checkbutton(settings_frame, 
-                                       text="Ignore Missing (process incomplete sets)",
-                                       variable=self.ignore_missing,
-                                       command=self.update_button_state)
-        ignore_check.pack()
-        
-    def on_drop(self, event):
-        # Get dropped files
-        files = self.root.tk.splitlist(event.data)
-        
-        added_count = 0
-        
-        for file_path in files:
-            # Remove curly braces if present (Windows sometimes adds them)
-            file_path = file_path.strip('{}')
-            
-            # Handle directories - recursively find image files
-            if os.path.isdir(file_path):
-                for root, dirs, filenames in os.walk(file_path):
-                    for filename in filenames:
-                        if filename.lower().endswith(('.png', '.jpg', '.jpeg', '.tga', '.tiff')):
-                            full_path = os.path.join(root, filename)
-                            if self.add_file(full_path):
-                                added_count += 1
-            elif os.path.isfile(file_path):
-                if self.add_file(file_path):
-                    added_count += 1
-        
-        if added_count > 0:
-            self.update_file_list()
-            self.status_label.config(text=f"Added {added_count} file(s). Ready to combine.")
-        
-        # Update button state based on ignore_missing setting
-        self.update_button_state()
-    
-    def add_file(self, file_path):
-        """Add a file to the appropriate group based on its texture type"""
-        filename = os.path.basename(file_path)
-        
-        # Detect texture type
-        texture_type, base_name = self.detect_texture_type(filename)
-        
-        if texture_type and base_name and base_name.strip():
-            # Create group if it doesn't exist
-            if base_name not in self.file_groups:
-                self.file_groups[base_name] = {
-                    'AO': None, 
-                    'ROUGH': None, 
-                    'METAL': None,
-                    'ALBEDO': None,
-                    'NORMAL': None,
-                    'HEIGHT': None
-                }
-            
-            # Add file to group
-            self.file_groups[base_name][texture_type] = file_path
-            return True
-        
-        return False
-    
-    def update_file_list(self):
-        """Update the listbox with current file groups"""
-        self.file_listbox.delete(0, tk.END)
-        
-        for base_name in sorted(self.file_groups.keys()):
-            group = self.file_groups[base_name]
-            
-            # Create status indicators for ORM maps
-            ao_status = "✓" if group['AO'] else "✗"
-            rough_status = "✓" if group['ROUGH'] else "✗"
-            metal_status = "✓" if group['METAL'] else "✗"
-            
-            # Create status indicators for additional maps
-            albedo_status = "✓" if group['ALBEDO'] else " "
-            normal_status = "✓" if group['NORMAL'] else " "
-            height_status = "✓" if group['HEIGHT'] else " "
-            
-            # Check if ORM set is complete
-            orm_complete = all([group['AO'], group['ROUGH'], group['METAL']])
-            
-            status_str = f"[{ao_status}AO {rough_status}R {metal_status}M] [{albedo_status}A {normal_status}N {height_status}D]"
-            
-            if orm_complete:
-                display_text = f"{status_str} ✓ {base_name}"
-                self.file_listbox.insert(tk.END, display_text)
-                self.file_listbox.itemconfig(tk.END, fg='green')
-            else:
-                display_text = f"{status_str}   {base_name}"
-                self.file_listbox.insert(tk.END, display_text)
-                self.file_listbox.itemconfig(tk.END, fg='orange')
-    
-    def has_complete_sets(self):
-        """Check if we have at least one complete ORM texture set"""
-        for group in self.file_groups.values():
-            if all([group['AO'], group['ROUGH'], group['METAL']]):
-                return True
-        return False
-    
-    def update_button_state(self):
-        """Update the combine button state based on ignore_missing setting"""
-        if self.ignore_missing.get():
-            # Enable if we have any files at all
-            if self.file_groups:
-                self.combine_btn.config(state='normal')
-            else:
-                self.combine_btn.config(state='disabled')
-        else:
-            # Enable only if we have complete sets
-            if self.has_complete_sets():
-                self.combine_btn.config(state='normal')
-            else:
-                self.combine_btn.config(state='disabled')
-    
-    def clear_all(self):
-        """Clear all loaded files"""
-        self.file_groups.clear()
-        self.file_listbox.delete(0, tk.END)
-        self.update_button_state()
-        self.status_label.config(text="Cleared. Ready to drop files.")
-    
+        self.prefix = tk.StringVar(value=DEFAULT_PREFIX)
+        self.name = tk.StringVar(value=DEFAULT_NAME)
+        self.suffixes = {k: tk.StringVar(value=v) for k, v in DEFAULT_SUFFIXES.items()}
+
+        self._style()
+        self._build_header()
+        self._build_naming()
+        self._build_footer()
+        self._build_list()
+
+        for var in (self.ignore_missing, self.prefix, self.name, *self.suffixes.values()):
+            var.trace_add("write", lambda *_: self.refresh())
+
+        root.drop_target_register(DND_FILES)
+        root.dnd_bind('<<Drop>>', self.on_drop)
+        self.refresh()
+
+    # -- layout --------------------------------------------------------------
+
+    def _style(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")   # the only stock theme that takes these colours
+        style.configure("BB.Treeview", background=CARD, fieldbackground=CARD,
+                        foreground=TEXT, borderwidth=0, relief="flat",
+                        bordercolor=CARD, lightcolor=CARD, darkcolor=CARD,
+                        rowheight=22, font=UI)
+        style.map("BB.Treeview", background=[("selected", ACCENT)],
+                  foreground=[("selected", TEXT)])
+        style.configure("BB.Treeview.Heading", background=PANEL, foreground=MUTED,
+                        relief="flat", borderwidth=0, padding=(6, 5), font=UI_SMALL)
+        style.map("BB.Treeview.Heading", background=[("active", HOVER)])
+        style.configure("BB.Vertical.TScrollbar", background=BORDER, troughcolor=DARK,
+                        bordercolor=DARK, lightcolor=BORDER,
+                        darkcolor=BORDER, arrowcolor=MUTED, borderwidth=0, relief="flat")
+        style.map("BB.Vertical.TScrollbar",
+                  background=[("active", ACCENT), ("pressed", ACCENT)])
+
     @staticmethod
-    def _strip_prefix(base_name):
-        """Strip leading T_ prefix (case-insensitive) to avoid doubling it on output."""
-        if base_name.lower().startswith('t_'):
-            return base_name[2:]
-        return base_name
+    def _label(parent, text="", bg=PANEL, fg=MUTED, font=UI_SMALL, **kw):
+        return tk.Label(parent, text=text, bg=bg, fg=fg, font=font, **kw)
 
-    def _strip_albedo_suffix(self, base_name):
-        """Strip any trailing albedo suffix (e.g. _BC) left over from generator naming like T_foo_BC_NORM."""
-        for suffix in self.ALBEDO_SUFFIXES:
-            if base_name.lower().endswith(suffix.lower()):
-                return base_name[:-len(suffix)]
-        return base_name
+    def _field(self, parent, text, var, width, padx=(0, 12)):
+        """A small caption with its entry underneath."""
+        box = tk.Frame(parent, bg=PANEL)
+        box.pack(side="left", padx=padx)
+        self._label(box, text).pack(anchor="w")
+        tk.Entry(box, textvariable=var, width=width, bg=CARD, fg=TEXT,
+                 insertbackground=TEXT, relief="flat", bd=0, highlightthickness=1,
+                 highlightbackground=BORDER, highlightcolor=ACCENT, font=UI).pack(ipady=3)
 
-    # A UDIM tile number at the end of the name: Grid_M.1001.png
-    UDIM_PATTERN = re.compile(r'\.(\d{4})$')
+    def _build_header(self):
+        header = tk.Frame(self.root, bg=PANEL, height=56)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        dot = tk.Canvas(header, width=10, height=10, bg=PANEL, highlightthickness=0)
+        dot.pack(side="left", padx=(22, 9))
+        dot.create_oval(0, 0, 10, 10, fill=ACCENT, outline="")
+        self._label(header, APP_TITLE, fg=TEXT, font=UI_TITLE).pack(side="left")
+        self.count_label = self._label(header)
+        self.count_label.pack(side="right", padx=22)
 
-    @classmethod
-    def split_udim(cls, name):
-        """Split a trailing UDIM tile (.1001 and up) off a name: ('Grid_M', '1001') or (name, None)."""
-        match = cls.UDIM_PATTERN.search(name)
-        if match and int(match.group(1)) >= 1001:
-            return name[:match.start()], match.group(1)
-        return name, None
+    def _build_naming(self):
+        panel = tk.Frame(self.root, bg=PANEL, padx=22)
+        panel.pack(fill="x")
+        row = tk.Frame(panel, bg=PANEL)
+        row.pack(fill="x")
+        self._field(row, "Prefix", self.prefix, 12)
+        self._field(row, "Name   (* = detected name)", self.name, 28, padx=(0, 28))
+        for output, caption in (('ORM', "ORM suffix"), ('ALBEDO', "Albedo suffix"),
+                                ('NORMAL', "Normal suffix"), ('HEIGHT', "Height suffix")):
+            self._field(row, caption, self.suffixes[output], 12)
+        self.example_label = self._label(panel, anchor="w")
+        self.example_label.pack(fill="x", pady=(8, 10))
+        tk.Frame(self.root, bg=ACCENT, height=2).pack(fill="x")
 
-    @classmethod
-    def output_name(cls, group_key, map_suffix, ext):
-        """T_<base>_<suffix><ext>, with a UDIM group's tile after the suffix: T_Grid_ORM.1001.png"""
-        base, tile = cls.split_udim(group_key)
-        return f"T_{base}_{map_suffix}" + (f".{tile}" if tile else "") + ext
+    def _build_list(self):
+        wrap = tk.Frame(self.root, bg=DARK)
+        wrap.pack(fill="both", expand=True, padx=22, pady=(14, 0))
+        scrollbar = ttk.Scrollbar(wrap, orient="vertical", style="BB.Vertical.TScrollbar")
+        scrollbar.pack(side="right", fill="y", padx=(6, 0))
+        card = tk.Frame(wrap, bg=CARD, highlightbackground=BORDER, highlightthickness=2)
+        card.pack(side="left", fill="both", expand=True)
 
-    def detect_texture_type(self, filename):
-        """Detect texture type based on filename suffix; a UDIM tile makes its own group (Grid.1001)."""
-        name, tile = self.split_udim(os.path.splitext(filename)[0])
-        texture_type, base_name = self._detect_suffix(name)
-        if tile and base_name:
-            base_name = f"{base_name}.{tile}"
-        return texture_type, base_name
+        self.tree = ttk.Treeview(card, style="BB.Treeview", show="tree headings",
+                                 columns=[c for c, _ in self.COLUMNS] + ["output"],
+                                 yscrollcommand=scrollbar.set)
+        scrollbar.configure(command=self.tree.yview)
+        self.tree.heading("#0", text="TEXTURE SET", anchor="w")
+        self.tree.column("#0", width=230, minwidth=120)
+        for column, caption in self.COLUMNS:
+            self.tree.heading(column, text=caption)
+            self.tree.column(column, width=62, anchor="center", stretch=False)
+        self.tree.heading("output", text="OUTPUT", anchor="w")
+        self.tree.column("output", width=300, minwidth=150)
+        for tag, colour in (("ready", GREEN), ("incomplete", YELLOW), ("conflict", RED)):
+            self.tree.tag_configure(tag, foreground=colour)
+        self.tree.pack(fill="both", expand=True)
 
-    def _detect_suffix(self, name_without_ext):
-        """Detect texture type from the name without its extension or UDIM tile"""
-        # Check each suffix type (case-insensitive)
-        for suffix in self.AO_SUFFIXES:
-            if name_without_ext.lower().endswith(suffix.lower()):
-                return 'AO', self._strip_albedo_suffix(self._strip_prefix(name_without_ext[:-len(suffix)]))
-        
-        for suffix in self.ROUGH_SUFFIXES:
-            if name_without_ext.lower().endswith(suffix.lower()):
-                return 'ROUGH', self._strip_albedo_suffix(self._strip_prefix(name_without_ext[:-len(suffix)]))
-        
-        for suffix in self.METAL_SUFFIXES:
-            if name_without_ext.lower().endswith(suffix.lower()):
-                return 'METAL', self._strip_albedo_suffix(self._strip_prefix(name_without_ext[:-len(suffix)]))
-        
-        for suffix in self.ALBEDO_SUFFIXES:
-            if name_without_ext.lower().endswith(suffix.lower()):
-                return 'ALBEDO', self._strip_prefix(name_without_ext[:-len(suffix)])
-        
-        for suffix in self.NORMAL_SUFFIXES:
-            if name_without_ext.lower().endswith(suffix.lower()):
-                return 'NORMAL', self._strip_albedo_suffix(self._strip_prefix(name_without_ext[:-len(suffix)]))
-        
-        for suffix in self.HEIGHT_SUFFIXES:
-            if name_without_ext.lower().endswith(suffix.lower()):
-                return 'HEIGHT', self._strip_albedo_suffix(self._strip_prefix(name_without_ext[:-len(suffix)]))
-        
-        # No recognized suffix — treat as Albedo/BC
-        return 'ALBEDO', self._strip_prefix(name_without_ext)
-            
-    def combine_all_textures(self):
-        """Combine all texture sets and rename albedo/normal/height maps"""
-        try:
-            complete_sets = []
-            incomplete_sets = []
-            processable_sets = []
-            
-            # Separate complete and incomplete ORM sets
-            for base_name, group in self.file_groups.items():
-                has_all_orm = all([group['AO'], group['ROUGH'], group['METAL']])
-                if has_all_orm:
-                    complete_sets.append((base_name, group))
-                    processable_sets.append((base_name, group))
-                elif self.ignore_missing.get():
-                    # Add to processable if ignore_missing is enabled
-                    incomplete_sets.append(base_name)
-                    processable_sets.append((base_name, group))
+        # Empty-state hint, shown over the list while it has no rows.
+        self.empty_hint = tk.Frame(card, bg=CARD)
+        self._label(self.empty_hint, "⬇", CARD, ACCENT, ("Segoe UI", 28)).pack()
+        self._label(self.empty_hint, "Drop texture files or folders here",
+                    CARD, TEXT, UI_BOLD).pack(pady=(4, 2))
+        self._label(self.empty_hint, "AO, roughness, metallic, albedo, normal, height.  "
+                                     "UDIM tiles are detected.", CARD).pack()
+
+    def _build_footer(self):
+        footer = tk.Frame(self.root, bg=DARK)
+        footer.pack(side="bottom", fill="x", padx=22, pady=14)
+        self.combine_btn = FlatButton(footer, "Combine All Textures",
+                                      self.combine_all_textures, primary=True)
+        self.combine_btn.pack(side="right")
+        FlatButton(footer, "Clear", self.clear_all).pack(side="right", padx=(0, 8))
+        tk.Checkbutton(footer, text="Process incomplete sets (missing maps are black)",
+                       variable=self.ignore_missing, bg=DARK, fg=MUTED,
+                       activebackground=DARK, activeforeground=TEXT, selectcolor=CARD,
+                       font=UI, bd=0, highlightthickness=0,
+                       cursor="hand2").pack(side="right", padx=(0, 16))
+        self.status_label = self._label(footer, "Ready. Drop files to begin.", DARK, font=UI)
+        self.status_label.pack(side="left")
+
+    # -- files ---------------------------------------------------------------
+
+    def on_drop(self, event):
+        self.add_paths(self.root.tk.splitlist(event.data))
+
+    def add_paths(self, dropped):
+        found = []
+        for path in dropped:
+            path = path.strip('{}')   # Windows sometimes leaves the braces on
+            if os.path.isdir(path):
+                for folder, subfolders, filenames in os.walk(path):
+                    # Our own output would otherwise come back in as a source.
+                    subfolders[:] = [s for s in subfolders if s != OUTPUT_FOLDER]
+                    found += [os.path.join(folder, f) for f in filenames
+                              if f.lower().endswith(IMAGE_EXTENSIONS)]
+            elif os.path.isfile(path):
+                found.append(path)
+        if not found:
+            return
+        # A re-dropped file moves to the end, so the latest drop wins its slot.
+        self.paths = [p for p in self.paths if p not in set(found)] + found
+        self.groups = build_groups(self.paths)
+        self.status_label.config(text=f"Added {len(found)} file(s).")
+        self.refresh()
+
+    def clear_all(self):
+        self.paths = []
+        self.groups = {}
+        self.status_label.config(text="Cleared. Ready to drop files.")
+        self.refresh()
+
+    # -- preview -------------------------------------------------------------
+
+    def naming(self):
+        return Naming(self.prefix.get(), self.name.get(),
+                      {k: v.get() for k, v in self.suffixes.items()})
+
+    def processable(self):
+        return {key: group for key, group in self.groups.items()
+                if self.ignore_missing.get() or orm_complete(group)}
+
+    def refresh(self):
+        """Redraw the list, the example names and the button for the current settings."""
+        naming = self.naming()
+        error = naming.error()
+        todo = self.processable()
+        plans = {key: plan_outputs(key, group, naming) for key, group in self.groups.items()}
+        collisions = find_collisions(p for key in todo for _, p in plans[key])
+
+        def tag_for(key):
+            if key in todo and any(os.path.normcase(p) in collisions for _, p in plans[key]):
+                return "conflict"
+            return "ready" if orm_complete(self.groups[key]) else "incomplete"
+
+        closed = {self.tree.item(i, "text") for i in self.tree.get_children()
+                  if self.tree.get_children(i) and not self.tree.item(i, "open")}
+        self.tree.delete(*self.tree.get_children())
+
+        sets = {}
+        for base, tile in sorted(self.groups, key=lambda k: (k[0].lower(), k[0], k[1] or "")):
+            sets.setdefault(base, []).append(tile)
+
+        for base, tiles in sets.items():
+            parent = ""
+            if tiles != [None]:
+                keys = [(base, t) for t in tiles]
+                tags = {tag_for(k) for k in keys}
+                worst = next(t for t in ("conflict", "incomplete", "ready") if t in tags)
+                counts = [sum(t in self.groups[k] for k in keys) for t, _ in self.COLUMNS]
+                title = f"{base}  ({len(tiles)} tile{'s' if len(tiles) != 1 else ''})"
+                parent = self.tree.insert(
+                    "", "end", text=title, open=title not in closed, tags=(worst,),
+                    values=[f"{n}/{len(tiles)}" if n else "" for n in counts] + [""])
+            for tile in tiles:
+                key = (base, tile)
+                group = self.groups[key]
+                marks = ["✓" if t in group else ("✗" if t in ORM_TYPES else "")
+                         for t, _ in self.COLUMNS]
+                if key in todo:
+                    output = ",  ".join(os.path.basename(p) for _, p in plans[key])
                 else:
-                    incomplete_sets.append(base_name)
-            
-            if not processable_sets:
-                messagebox.showwarning("No Sets to Process", 
-                    "No texture sets found to process.")
+                    output = "skipped, incomplete"
+                self.tree.insert(parent, "end", text=(tile or "no tile") if parent else base,
+                                 values=marks + [output], tags=(tag_for(key),))
+
+        if self.groups:
+            self.empty_hint.place_forget()
+        else:
+            self.empty_hint.place(relx=0.5, rely=0.5, anchor="center")
+
+        if error:
+            self.example_label.config(text=error, fg=RED)
+        elif collisions:
+            self.example_label.config(
+                fg=RED, text="Several files would get the same name. Add * to the name, "
+                             "or make the suffixes different.")
+        else:
+            base, tile = next(iter(todo or self.groups), ("Wood", None))
+            names = [naming.filename(base, tile, output, ".png") for output in DEFAULT_SUFFIXES]
+            self.example_label.config(text="Example:  " + "    ".join(names), fg=MUTED)
+
+        self.count_label.config(
+            text=f"{len(self.paths)} files   {len(sets)} texture sets" if self.paths else "")
+        self.combine_btn.set_enabled(todo and not error and not collisions)
+
+    # -- processing ----------------------------------------------------------
+
+    def combine_all_textures(self):
+        """Write the ORM textures and copy albedo/normal/height under their new names."""
+        naming = self.naming()
+        todo = self.processable()
+        skipped = [key for key in self.groups if key not in todo]
+        if skipped:
+            names = [".".join(filter(None, key)) for key in skipped]
+            if not messagebox.askyesno(
+                    "Incomplete Sets Detected",
+                    f"Found {len(names)} incomplete ORM set(s):\n" + "\n".join(names[:5])
+                    + ("\n..." if len(names) > 5 else "")
+                    + f"\n\nContinue with {len(todo)} complete set(s)?"):
                 return
-            
-            # Warn about incomplete sets if not ignoring
-            if incomplete_sets and not self.ignore_missing.get():
-                response = messagebox.askyesno("Incomplete Sets Detected",
-                    f"Found {len(incomplete_sets)} incomplete ORM set(s):\n" +
-                    "\n".join(incomplete_sets[:5]) +
-                    ("\n..." if len(incomplete_sets) > 5 else "") +
-                    f"\n\nContinue with {len(complete_sets)} complete set(s)?")
-                if not response:
-                    return
-            
-            # Process all sets
-            orm_success = 0
-            orm_partial = 0
-            albedo_renamed = 0
-            normal_renamed = 0
-            height_renamed = 0
-            error_count = 0
-            errors = []
-            
-            self.status_label.config(text=f"Processing 0/{len(processable_sets)}...")
-            self.root.update()
-            
-            for idx, (base_name, group) in enumerate(processable_sets, 1):
+
+        done, partial, errors = Counter(), 0, []
+        for index, (key, group) in enumerate(todo.items(), 1):
+            self.status_label.config(text=f"Processing {index}/{len(todo)}...")
+            self.root.update_idletasks()
+            for output, path in plan_outputs(key, group, naming):
                 try:
-                    # Determine output directory (create Converted subfolder)
-                    source_file = None
-                    for file_type in ['AO', 'ROUGH', 'METAL', 'ALBEDO', 'NORMAL', 'HEIGHT']:
-                        if group[file_type]:
-                            source_file = group[file_type]
-                            break
-                    
-                    if not source_file:
-                        continue
-                    
-                    source_dir = os.path.dirname(source_file)
-                    output_dir = os.path.join(source_dir, "Converted")
-                    
-                    # Create Converted folder if it doesn't exist
-                    os.makedirs(output_dir, exist_ok=True)
-                    
-                    # Process ORM combining
-                    if all([group['AO'], group['ROUGH'], group['METAL']]):
-                        # Complete ORM set
-                        ao_img = Image.open(group['AO']).convert('RGB')
-                        rough_img = Image.open(group['ROUGH']).convert('RGB')
-                        metal_img = Image.open(group['METAL']).convert('RGB')
-                        
-                        # Check if all images have the same size
-                        if not (ao_img.size == rough_img.size == metal_img.size):
-                            errors.append(f"{base_name}: Size mismatch")
-                            error_count += 1
-                        else:
-                            # Extract red channels
-                            ao_channel = ao_img.split()[0]
-                            rough_channel = rough_img.split()[0]
-                            metal_channel = metal_img.split()[0]
-                            
-                            # Combine into RGB (ORM)
-                            orm_img = Image.merge('RGB', (ao_channel, rough_channel, metal_channel))
-                            output_path = os.path.join(output_dir, self.output_name(base_name, "ORM", ".png"))
-                            orm_img.save(output_path, 'PNG')
-                            orm_success += 1
-                    elif self.ignore_missing.get():
-                        # Partial ORM with missing channels (fill with black)
-                        channels = [None, None, None]
-                        size = None
-                        
-                        if group['AO']:
-                            ao_img = Image.open(group['AO']).convert('RGB')
-                            channels[0] = ao_img.split()[0]
-                            size = channels[0].size
-                        
-                        if group['ROUGH']:
-                            rough_img = Image.open(group['ROUGH']).convert('RGB')
-                            channels[1] = rough_img.split()[0]
-                            if not size:
-                                size = channels[1].size
-                        
-                        if group['METAL']:
-                            metal_img = Image.open(group['METAL']).convert('RGB')
-                            channels[2] = metal_img.split()[0]
-                            if not size:
-                                size = channels[2].size
-                        
-                        # Fill missing channels with black
-                        if size:
-                            for i in range(3):
-                                if channels[i] is None:
-                                    channels[i] = Image.new('L', size, 0)
-                            
-                            orm_img = Image.merge('RGB', tuple(channels))
-                            output_path = os.path.join(output_dir, self.output_name(base_name, "ORM", ".png"))
-                            orm_img.save(output_path, 'PNG')
-                            orm_partial += 1
-                    
-                    # Rename Albedo if present
-                    if group['ALBEDO']:
-                        try:
-                            ext = os.path.splitext(group['ALBEDO'])[1]
-                            new_path = os.path.join(output_dir, self.output_name(base_name, "BC", ext))
-                            shutil.copy2(group['ALBEDO'], new_path)
-                            albedo_renamed += 1
-                        except Exception as e:
-                            errors.append(f"{base_name} Albedo: {str(e)}")
-                            error_count += 1
-                    
-                    # Rename Normal if present
-                    if group['NORMAL']:
-                        try:
-                            ext = os.path.splitext(group['NORMAL'])[1]
-                            new_path = os.path.join(output_dir, self.output_name(base_name, "N", ext))
-                            shutil.copy2(group['NORMAL'], new_path)
-                            normal_renamed += 1
-                        except Exception as e:
-                            errors.append(f"{base_name} Normal: {str(e)}")
-                            error_count += 1
-                    
-                    # Rename Height if present
-                    if group['HEIGHT']:
-                        try:
-                            ext = os.path.splitext(group['HEIGHT'])[1]
-                            new_path = os.path.join(output_dir, self.output_name(base_name, "D", ext))
-                            shutil.copy2(group['HEIGHT'], new_path)
-                            height_renamed += 1
-                        except Exception as e:
-                            errors.append(f"{base_name} Height: {str(e)}")
-                            error_count += 1
-                    
-                    # Update status
-                    self.status_label.config(text=f"Processing {idx}/{len(processable_sets)}...")
-                    self.root.update()
-                    
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    if output == 'ORM':
+                        combine_orm(group, path)
+                        partial += not orm_complete(group)
+                    else:
+                        shutil.copy2(group[output], path)
+                    done[output] += 1
                 except Exception as e:
-                    errors.append(f"{base_name}: {str(e)}")
-                    error_count += 1
-            
-            # Show results
-            result_message = f"Processing complete!\n\n"
-            result_message += f"✓ Created {orm_success} complete ORM texture(s)\n"
-            if orm_partial > 0:
-                result_message += f"✓ Created {orm_partial} partial ORM(s) with missing channels\n"
-            if albedo_renamed > 0:
-                result_message += f"✓ Renamed {albedo_renamed} Albedo map(s) to _BC\n"
-            if normal_renamed > 0:
-                result_message += f"✓ Renamed {normal_renamed} Normal map(s) to _N\n"
-            if height_renamed > 0:
-                result_message += f"✓ Renamed {height_renamed} Height map(s) to _D\n"
-            result_message += f"\n📁 All files saved to 'Converted' subfolder(s)\n"
-            
-            if error_count > 0:
-                result_message += f"\n⚠ {error_count} error(s) occurred:\n" + "\n".join(errors[:10])
-                if len(errors) > 10:
-                    result_message += f"\n... and {len(errors) - 10} more"
-                messagebox.showwarning("Batch Complete with Errors", result_message)
-            else:
-                messagebox.showinfo("Success!", result_message)
-            
-            status_text = f"Complete! ORM:{orm_success}"
-            if orm_partial > 0:
-                status_text += f"(+{orm_partial} partial)"
-            status_text += f", Albedo:{albedo_renamed}, Normal:{normal_renamed}, Height:{height_renamed}, Errors:{error_count}"
-            self.status_label.config(text=status_text)
-            
-        except Exception as e:
-            messagebox.showerror("Error", f"Batch processing failed:\n{str(e)}")
-            self.status_label.config(text="Error occurred during processing.")
+                    errors.append(f"{os.path.basename(path)}: {e}")
+
+        lines = [f"Created {done['ORM']} ORM texture(s)"
+                 + (f", {partial} with missing channels" if partial else "")]
+        for output, caption in (('ALBEDO', "albedo"), ('NORMAL', "normal"), ('HEIGHT', "height")):
+            if done[output]:
+                lines.append(f"Copied and renamed {done[output]} {caption} map(s)")
+        lines.append(f"\nSaved to the '{OUTPUT_FOLDER}' subfolder(s)")
+        self.status_label.config(
+            text=f"Done. {sum(done.values())} file(s) written, {len(errors)} error(s).")
+        if errors:
+            lines.append(f"\n{len(errors)} error(s):\n" + "\n".join(errors[:10]))
+            if len(errors) > 10:
+                lines.append(f"... and {len(errors) - 10} more")
+            messagebox.showwarning("Batch Complete with Errors", "\n".join(lines))
+        else:
+            messagebox.showinfo("Batch Complete", "\n".join(lines))
+
+
 def main():
     root = TkinterDnD.Tk()
-    app = ORMCombiner(root)
+    ORMCombiner(root)
     root.mainloop()
+
 
 if __name__ == "__main__":
     main()

@@ -16,9 +16,30 @@ The tool automatically detects common texture suffixes including:
 - **Roughness**: _ROUGH, _rough, _R, _r, _Roughness, _roughness, _GLOSS, _gloss, _Glossiness
 - **Metallic**: _METAL, _metal, _MET, _met, _M, _m, _Metallic, _metallic, _Metalness, _metalness
 
-Output files: `(BaseName)_ORM.png` (saved in same directory as source files)
+It also recognises albedo, normal and height maps, and copies them under matching names.
 
-**UDIM tiles:** a tile number after the suffix (`Grid_M.1001.png`, `Grid_R.1001.png`) is recognised. Each tile is its own set, and its outputs keep the number: `T_Grid_ORM.1001.png`.
+Everything is saved in a `Converted` subfolder next to the source files. Your source files are never changed.
+
+## Output names
+
+Names are built as **prefix + name + suffix**, and the list previews them as you type.
+
+| Field | Default | Notes |
+|---|---|---|
+| Prefix | `T_` | Not doubled if the source name already starts with it |
+| Name | `*` | `*` is the detected name. `hero_*` adds to it, `hero` replaces it |
+| Suffixes | `_ORM` `_BC` `_N` `_D` | One each for ORM, albedo, normal and height |
+
+Separators such as `_` are part of what you type. If two files would end up with the same name, they turn red and the Combine button is disabled.
+
+## UDIM tiles
+
+The tile number can come after or before the map suffix, with a dot or an underscore:
+`Grid_M.1001.png`, `Grid_M_1001.png`, `Grid.1001_M.png`, `Grid_1001_M.png`
+
+Tiles are listed together under their texture set and each tile gets its own ORM. Outputs always use the standard form: `T_Grid_ORM.1001.png`.
+
+With an underscore, only 1001 to 1999 count as tiles, so resolutions such as `_2048` stay in the name. `_1024` counts as a tile only when the same texture has other tiles.
 
 ## Installation
 
@@ -35,7 +56,6 @@ pip install -r requirements.txt
 ```bash
 python orm_combiner.py
 ```
-or just double-click `run_orm_combiner.bat`
 
 2. Drag and drop texture files or entire folders into the window
    - Files can have any common AO, Roughness, or Metallic suffix (see list above)
@@ -46,17 +66,20 @@ or just double-click `run_orm_combiner.bat`
    - ✓ = Complete set (all three maps found)
    - ✗ = Missing maps
    - Green text = Ready to process
-   - Orange text = Incomplete set (will be skipped)
+   - Yellow text = Incomplete set (skipped unless "Process incomplete sets" is ticked)
+   - Red text = Output name conflict
 
-4. Click "Combine All Textures" to process all complete sets
+4. Adjust the prefix, name and suffixes if needed
 
-5. ORM files will be saved in the same directory as their source files
+5. Click "Combine All Textures" to process all complete sets
+
+6. Results are saved in a `Converted` subfolder next to the source files
 
 ## Examples
 
 **Single texture set:**
 - Drop: `wood_ao.png`, `wood_rough.png`, `wood_metal.png`
-- Creates: `wood_ORM.png`
+- Creates: `Converted/T_wood_ORM.png`
 
 **Batch processing:**
 - Drop an entire folder containing 200+ textures
