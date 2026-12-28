@@ -22,20 +22,25 @@ from tkinterdnd2 import DND_FILES, TkinterDnD
 
 APP_TITLE = "ORM Texture Combiner"
 
-# ── palette, shared with BB_FileRenamer ─────────────────────────────────────
-DARK = "#0f0f17"
-PANEL = "#17172a"
-CARD = "#1e1e35"
-ACCENT = "#7c3aed"
-ACCENT_HOVER = "#8b5cf6"
-GREEN = "#4ade80"
-RED = "#f87171"
-YELLOW = "#fbbf24"
-TEXT = "#f1f5f9"
-MUTED = "#64748b"
-BORDER = "#2d2d4e"
-HOVER = "#252545"
-DISABLED = "#4a4a68"
+# ── palette, shared with BB_SpriteSheet_Maker ───────────────────────────────
+DARK = "#26262a"            # window
+PANEL = "#303036"           # header and naming fields
+CARD = "#1c1c1f"            # list and text entries
+BORDER = "#45454c"
+ACCENT = "#4aa3ff"
+SELECTED = "#2f6fae"
+PRIMARY = "#2a78c8"         # main action button
+PRIMARY_HOVER = "#3489dc"
+BUTTON = "#3a3a40"
+HOVER = "#46464e"
+BUTTON_OFF = "#2b2b2f"
+DISABLED = "#77777d"
+TEXT = "#dedee2"
+BRIGHT = "#ffffff"
+MUTED = "#9a9aa0"
+GREEN = "#7ddc7d"
+RED = "#ff8f8f"
+YELLOW = "#d6a93a"
 
 UI = ("Segoe UI", 9)
 UI_SMALL = ("Segoe UI", 8)
@@ -221,15 +226,15 @@ class FlatButton(tk.Label):
 
     def _enter(self, _event):
         if self._enabled:
-            self.configure(bg=ACCENT_HOVER if self._primary else HOVER, fg=TEXT)
+            self.configure(bg=PRIMARY_HOVER if self._primary else HOVER)
 
     def _paint(self):
         if not self._enabled:
-            self.configure(bg=CARD, fg=DISABLED, cursor="")
+            self.configure(bg=BUTTON_OFF, fg=DISABLED, cursor="")
         elif self._primary:
-            self.configure(bg=ACCENT, fg=TEXT, cursor="hand2")
+            self.configure(bg=PRIMARY, fg=BRIGHT, cursor="hand2")
         else:
-            self.configure(bg=CARD, fg=MUTED, cursor="hand2")
+            self.configure(bg=BUTTON, fg=TEXT, cursor="hand2")
 
     def set_enabled(self, on):
         self._enabled = bool(on)
@@ -277,8 +282,8 @@ class ORMCombiner:
                         foreground=TEXT, borderwidth=0, relief="flat",
                         bordercolor=CARD, lightcolor=CARD, darkcolor=CARD,
                         rowheight=22, font=UI)
-        style.map("BB.Treeview", background=[("selected", ACCENT)],
-                  foreground=[("selected", TEXT)])
+        style.map("BB.Treeview", background=[("selected", SELECTED)],
+                  foreground=[("selected", BRIGHT)])
         style.configure("BB.Treeview.Heading", background=PANEL, foreground=MUTED,
                         relief="flat", borderwidth=0, padding=(6, 5), font=UI_SMALL)
         style.map("BB.Treeview.Heading", background=[("active", HOVER)])
